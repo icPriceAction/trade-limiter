@@ -2,35 +2,44 @@
 // Tool Name:    icPA - Trade Limiter
 // Class:        icPATradeLimiter
 // Category:     Indicator
-// Version:      2.3.2
+// Version:      3.0.0
 // Platform:     NinjaTrader 8.0+
 // Author:       Istvan Cebrian
 // Brand:        icPriceAction
 // Website:      https://icpriceaction.com
 // Repository:   https://github.com/icPriceAction/trade-limiter
 // YouTube:      https://youtube.com/@icPriceAction
-// Support:      https://buymeacoffee.com/icpriceaction
 //
 // License:      Free for personal trading use. Commercial resale, redistribution,
 //               or repackaging is strictly prohibited. See LICENSE in official repository.
 //
 // Description:  Session discipline dashboard that counts your trades, win/loss streaks and
-//               realized P&L from the selected account's fills, warns before limits, and can
-//               optionally block new entries after a limit, during a loss cooldown or outside
-//               a trade window. Positions you already hold are never closed.
+//               realized P&L from the selected account's fills, warns before limits, and shows
+//               clear on-chart stop messages. Visual and audible only: it never touches orders.
 //
 // Changelog:
-//   v2.3.2              - Initial public release. Cleaned and optimized by icPriceAction.
-//   v2.3.1              - Loss cooldown with countdown and optional entry blocking; a blocked
+//   v3.0.0 (2026-12-22) - BREAKING: all order blocking removed (Block Entries After Limit, Block
+//                           Entries Outside Window, Block Entries During Cooldown). The tool is now
+//                           visual and audible only and never cancels or submits orders.
+//   v3.0.0 (2026-12-22) - New "Count Only Trades In Window": each chart counts only trades opened
+//                           inside its own trade window, so two charts can run separate rule sets.
+//   v3.0.0 (2026-12-22) - New "Dollar Limits Scope": per-window (default) or whole-session dollar
+//                           limits when counting only in-window trades.
+//   v3.0.0 (2026-12-22) - With window-only counting, a chart shows "Window closed" once its window
+//                           ends; settings that don't apply are hidden in the settings panel.
+//   v3.0.0 (2026-12-22) - Bottom dashboard positions now sit above the time axis, measured from the
+//                           price panel, so they line up with other icPA chart toolbars.
+//   v2.3.2 (2023-09-23) - Initial public release. Cleaned and optimized by icPriceAction.
+//   v2.3.1 (date unknown) - Loss cooldown with countdown and optional entry blocking; a blocked
 //                           fill is undone only once across several charts; blocked limit-order
 //                           cancels retry, plus a once-a-second sweep.
-//   v2.3.0              - Limits use realized P&L only (open P&L is display-only and turns amber
+//   v2.3.0 (date unknown) - Limits use realized P&L only (open P&L is display-only and turns amber
 //                           when closing would breach the max loss); chart dimming; blocking-only
 //                           enforcement that never closes held positions; optional win-streak
 //                           warning; reason-coloured limit message; window follows Playback clock.
-//   v2.2.0              - Redesigned dashboard (Dark/Light/Custom themes, compact mode, progress
+//   v2.2.0 (date unknown) - Redesigned dashboard (Dark/Light/Custom themes, compact mode, progress
 //                           bars); trade window with its own time zone; early warnings with sound.
-//   v2.1.0              - Per-instrument session P&L from own fills (or account-wide P&L);
+//   v2.1.0 (date unknown) - Per-instrument session P&L from own fills (or account-wide P&L);
 //                           SessionIterator session start; thread-safe state; latched limits;
 //                           optional entry blocking after the limit and outside the trade window.
 // =========================================================================================
@@ -62,6 +71,7 @@ using NinjaTrader.Core.FloatingPoint;
 // ---------------------------------------------------------
 // Custom drop-downs are declared OUTSIDE the namespace.
 // Prefixed "icPATL_" so they never clash with other scripts
+// (including the private CustomTradeLimit build).
 // ---------------------------------------------------------
 public enum icPATL_LimitMode
 {
@@ -99,8 +109,16 @@ public enum icPATL_WindowTimeZone
 	NinjaTraderSetting
 }
 
+public enum icPATL_DollarScope
+{
+	PerWindow,
+	WholeSession
+}
+
 namespace NinjaTrader.NinjaScript.Indicators.icPA
 {
+	// Hides settings that don't apply to the current choices (see icPATradeLimiterConverter below)
+	[TypeConverter("NinjaTrader.NinjaScript.Indicators.icPA.icPATradeLimiterConverter")]
 	public class icPATradeLimiter : Indicator
 	{
 		private const string LogPrefix = "icPA Trade Limiter: ";
@@ -113,7 +131,8 @@ namespace NinjaTrader.NinjaScript.Indicators.icPA
 		private int totalTrades = 0;
 		private int consecWins = 0;
 		private int consecLosses = 0;
-		private double sessionNetPnl = 0.0;
+		private double sessionNetPnl = 0.0;			// counted trades only (in-window trades when window-only counting is on)
+		private double sessionNetPnlAll = 0.0;		// every trade closed this session
 		private bool limitReached = false;
 		private LimitKind limitKind = LimitKind.None;
 
@@ -129,6 +148,7 @@ namespace NinjaTrader.NinjaScript.Indicators.icPA
 		private double avgPrice = 0.0;
 		private double posGrossPnl = 0.0;
 		private double posCommission = 0.0;
+		private DateTime posOpenTime = DateTime.MinValue;	// time of the fill that opened the current position
 
 		// --- System state ---
 		private DateTime currentSessionStartTime = DateTime.MinValue;
@@ -141,20 +161,14 @@ namespace NinjaTrader.NinjaScript.Indicators.icPA
 		private TimeZoneInfo windowTz = null;
 		private readonly BoundedIdSet processedExecutionIds = new BoundedIdSet(20000);	// guarded by stateLock
 		private readonly List<Execution> pendingLiveFills = new List<Execution>();		// guarded by stateLock
-		private readonly BoundedIdSet cancelledOrderIds = new BoundedIdSet(2000);		// guarded by stateLock
 
 		private DateTime cooldownUntil = DateTime.MinValue;	// guarded by stateLock
-
-		// Shared by every copy of the indicator (several charts on the same account)
-		private static readonly object undoLock = new object();
-		private static readonly BoundedIdSet UndoneFillKeys = new BoundedIdSet(2000);	// guarded by undoLock
 
 		// --- UI-thread only ---
 		private Dispatcher uiDispatcher;
 		private bool isCompact = false;
 		private string lastWarningSounded = "";
 		private string lastBodyKey = null;
-		private readonly List<Order> sweepBuffer = new List<Order>();
 		private TlPalette pal;
 		private FontFamily uiFont;
 		private Grid chartGrid;
@@ -173,9 +187,9 @@ namespace NinjaTrader.NinjaScript.Indicators.icPA
 		{
 			if (State == State.SetDefaults)
 			{
-				Description									= "Session discipline dashboard: counts your trades, win/loss streaks and realized P&L from the selected account's own fills, warns before a limit is hit, adds an optional cooldown after a loss and an optional trade-time window, and can block new entries (never closes a position you hold). Tracking starts when the chart goes live and includes today's earlier fills.\r\n"
-															+ "Developed by Istvan Cebrian | https://icpriceaction.com\r"
-															+ "Support this free tool: https://buymeacoffee.com/icpriceaction";
+				Description = "Session discipline dashboard: counts your trades, win/loss streaks and realized P&L from the selected account's own fills, warns before a limit is hit, adds an optional cooldown after a loss and an optional trade-time window (optionally counting only trades opened inside it, so several charts can each run their own window). Visual and audible only: it never cancels or submits orders.\r\n"
+                            + "\nDeveloped by Istvan Cebrian | https://icpriceaction.com\r"
+                            + "Support this free tool: https://buymeacoffee.com/icpriceaction";
 				Name										= "icPA - Trade Limiter";
 				Calculate									= Calculate.OnEachTick;
 				IsOverlay									= true;
@@ -192,9 +206,8 @@ namespace NinjaTrader.NinjaScript.Indicators.icPA
 				StartTime									= DateTime.Parse("09:30", System.Globalization.CultureInfo.InvariantCulture);
 				EndTime										= DateTime.Parse("12:00", System.Globalization.CultureInfo.InvariantCulture);
 				WindowTimeZone								= icPATL_WindowTimeZone.USEastern;
-				BlockEntriesAfterLimit						= false;	// off by default; never closes a held position
-				BlockEntriesOutsideWindow					= false;
-				BlockEntriesDuringCooldown					= false;
+				CountOnlyTradesInWindow						= false;
+				DollarLimitsScope							= icPATL_DollarScope.PerWindow;
 
 				// 2. Visuals
 				ShowDashboardBox							= true;
@@ -250,7 +263,7 @@ namespace NinjaTrader.NinjaScript.Indicators.icPA
 
 				// One-time prerequisite warnings (printed once per load, never per bar)
 				if (myAccount == null)
-					Print(LogPrefix + "account '" + AccountName + "' was not found. Nothing will be tracked or blocked until a valid Account Name is selected.");
+					Print(LogPrefix + "account '" + AccountName + "' was not found. Nothing will be tracked until a valid Account Name is selected.");
 
 				if (Calculate == Calculate.OnBarClose)
 					Print(LogPrefix + "Calculate is set to 'On bar close'. Limits still work from fills, but Open P&L and the session reset only update when a bar closes. 'On each tick' is recommended.");
@@ -269,13 +282,12 @@ namespace NinjaTrader.NinjaScript.Indicators.icPA
 			}
 			else if (State == State.Terminated)
 			{
-				// Stops account callbacks, the UI timer and the order sweep from acting after removal
+				// Stops account callbacks and the UI timer from acting after removal
 				isTerminated = true;
 
 				if (myAccount != null && isSubscribed)
 				{
 					myAccount.ExecutionUpdate -= OnAccountExecutionUpdate;
-					myAccount.OrderUpdate -= OnAccountOrderUpdate;
 					isSubscribed = false;
 				}
 
@@ -325,7 +337,6 @@ namespace NinjaTrader.NinjaScript.Indicators.icPA
 
 			// Subscribe first; any fill arriving during the rebuild is queued, not processed early.
 			myAccount.ExecutionUpdate += OnAccountExecutionUpdate;
-			myAccount.OrderUpdate += OnAccountOrderUpdate;
 			isSubscribed = true;
 
 			string master = Instrument.MasterInstrument.Name;
@@ -347,13 +358,12 @@ namespace NinjaTrader.NinjaScript.Indicators.icPA
 			lock (stateLock)
 			{
 				isRebuilding = true;
-				int unused;
 
 				foreach (Execution e in snapshot)
-					ProcessExecutionLocked(e, accR, accU, out unused);
+					ProcessExecutionLocked(e, accR, accU);
 
 				foreach (Execution e in pendingLiveFills.OrderBy(x => x.Time))
-					ProcessExecutionLocked(e, accR, accU, out unused);
+					ProcessExecutionLocked(e, accR, accU);
 
 				pendingLiveFills.Clear();
 				isRebuilding = false;
@@ -381,9 +391,6 @@ namespace NinjaTrader.NinjaScript.Indicators.icPA
 			ReadAccountPnl(out accR, out accU);
 
 			bool triggered;
-			int addedQty;
-			bool longExposure;
-			bool limitNow;
 
 			lock (stateLock)
 			{
@@ -393,142 +400,27 @@ namespace NinjaTrader.NinjaScript.Indicators.icPA
 					return;
 				}
 
-				triggered = ProcessExecutionLocked(ex, accR, accU, out addedQty);
-				longExposure = currentQty > 0;
-				limitNow = limitReached;
+				triggered = ProcessExecutionLocked(ex, accR, accU);
 			}
 
 			if (triggered)
 				OnLimitTriggered();
 
-			// Market orders can fill before they can be cancelled. If a blocked entry fills,
-			// undo ONLY that fill with an offsetting order - any position you already held
-			// is never touched. Our own undo orders are never treated as entries.
-			if (addedQty > 0 && (ex.Order == null || ex.Order.Name != BlockOrderName))
-			{
-				if (BlockEntriesAfterLimit && limitNow)
-					UndoBlockedFill(ex, addedQty, longExposure, "entry filled after daily limit");
-				else if (BlockEntriesDuringCooldown && IsInCooldown())
-					UndoBlockedFill(ex, addedQty, longExposure, "entry filled during cooldown");
-				else if (BlockEntriesOutsideWindow && IsWindowClosedNow())
-					UndoBlockedFill(ex, addedQty, longExposure, "entry filled outside trade window");
-			}
-
 			RequestUiRefresh();
 		}
 
-		private void OnAccountOrderUpdate(object sender, OrderEventArgs e)
+		// Window-only counting is on (needs the trade window enabled too)
+		private bool WindowScoped
 		{
-			if (isTerminated || !isReady || !AnyEntryBlockingEnabled()) return;
-
-			Order o = e.Order;
-			if (o == null || !IsCancellableState(e.OrderState)) return;
-
-			string reason = BlockReasonFor(o);
-			if (reason != null)
-				CancelBlockedOrder(o, reason);
-		}
-
-		private bool AnyEntryBlockingEnabled()
-		{
-			return BlockEntriesAfterLimit
-				|| (BlockEntriesOutsideWindow && EnableTradeWindow)
-				|| (BlockEntriesDuringCooldown && CooldownMinutes > 0);
-		}
-
-		private static bool IsCancellableState(OrderState state)
-		{
-			return state == OrderState.Accepted || state == OrderState.Working || state == OrderState.TriggerPending;
-		}
-
-		// Why this order must not be allowed right now, or null if it is fine.
-		private string BlockReasonFor(Order o)
-		{
-			if (o.Instrument == null || o.Instrument.MasterInstrument.Name != Instrument.MasterInstrument.Name) return null;
-
-			// Never touch our own undo orders, or exits / protective orders for an existing position
-			if (o.Name == BlockOrderName) return null;
-
-			string reason = null;
-			bool limitNow = false;
-			if (BlockEntriesAfterLimit) { lock (stateLock) { limitNow = limitReached; } }
-
-			if (limitNow)																		reason = "daily limit reached";
-			else if (BlockEntriesDuringCooldown && IsInCooldown())								reason = "cooldown after a loss";
-			else if (BlockEntriesOutsideWindow && EnableTradeWindow && IsWindowClosedNow())	reason = "outside trade window";
-			if (reason == null) return null;
-
-			if (IsPositionReducing(o)) return null;
-			return reason;
-		}
-
-		// Sends a cancel every time it is called (a cancel sent while the order is still being
-		// accepted can be ignored, so later calls retry). Logs only the first attempt per order.
-		private void CancelBlockedOrder(Order o, string reason)
-		{
-			if (myAccount == null) return;
-
-			bool firstTime;
-			lock (stateLock) { firstTime = cancelledOrderIds.Add(o.OrderId); }
-
-			try
-			{
-				myAccount.Cancel(new[] { o });
-				if (firstTime)
-					Print(string.Format("{0}cancelled new entry order {1} ({2} {3} {4}) - {5}.",
-						LogPrefix, o.OrderId, o.OrderAction, o.Quantity, o.Instrument.FullName, reason));
-			}
-			catch (Exception ex)
-			{
-				Print(LogPrefix + "failed to cancel order - " + ex.Message);
-			}
-		}
-
-		// Safety net, run once a second on the UI thread: cancel any blocked entry order still
-		// resting on the account (e.g. a Buy Bid / Sell Ask placed while trading is blocked).
-		private void SweepBlockedOrders()
-		{
-			if (isTerminated || !isReady || myAccount == null || !AnyEntryBlockingEnabled()) return;
-
-			sweepBuffer.Clear();
-			try
-			{
-				string master = Instrument.MasterInstrument.Name;
-				lock (myAccount.Orders)
-				{
-					foreach (Order o in myAccount.Orders)
-					{
-						if (o.Instrument != null && o.Instrument.MasterInstrument.Name == master && IsCancellableState(o.OrderState))
-							sweepBuffer.Add(o);
-					}
-				}
-			}
-			catch
-			{
-				sweepBuffer.Clear();
-				return;
-			}
-
-			for (int i = 0; i < sweepBuffer.Count; i++)
-			{
-				Order o = sweepBuffer[i];
-				string reason = BlockReasonFor(o);
-				if (reason != null)
-					CancelBlockedOrder(o, reason);
-			}
-
-			sweepBuffer.Clear();
+			get { return EnableTradeWindow && CountOnlyTradesInWindow; }
 		}
 
 		// -------------------------------------------------------------
 		// POSITION MATH (call with stateLock held)
 		// Returns true if this fill newly triggered the limit (live only).
 		// -------------------------------------------------------------
-		// addedQty = contracts of NEW exposure this fill created (adding to or reversing a position).
-		private bool ProcessExecutionLocked(Execution ex, double accR, double accU, out int addedQty)
+		private bool ProcessExecutionLocked(Execution ex, double accR, double accU)
 		{
-			addedQty = 0;
-
 			if (string.IsNullOrEmpty(ex.ExecutionId)) return false;
 			if (!processedExecutionIds.Add(ex.ExecutionId)) return false;
 
@@ -544,11 +436,11 @@ namespace NinjaTrader.NinjaScript.Indicators.icPA
 			// Opening or adding to a position
 			if (currentQty == 0 || Math.Sign(currentQty) == Math.Sign(signedQty))
 			{
+				if (currentQty == 0) posOpenTime = ex.Time;	// the trade belongs to the window it was opened in
 				int absCur = Math.Abs(currentQty);
 				avgPrice = absCur == 0 ? price : ((avgPrice * absCur) + (price * qty)) / (absCur + qty);
 				currentQty += signedQty;
 				posCommission += ex.Commission;
-				addedQty = qty;
 				return false;
 			}
 
@@ -567,19 +459,26 @@ namespace NinjaTrader.NinjaScript.Indicators.icPA
 
 			// Position flat or reversed: the round trip is complete
 			double netTradePnl = posGrossPnl - posCommission;
+			DateTime tradeOpenTime = posOpenTime;
 			posGrossPnl = 0.0;
 
 			int openQty = Math.Abs(currentQty);
 			posCommission = openQty * commPerContract;
 			avgPrice = openQty > 0 ? price : 0.0;
-			addedQty = openQty; // a reversal opens a new position
+			posOpenTime = openQty > 0 ? ex.Time : DateTime.MinValue;
 
 			// Only count trades that closed inside the current session
 			if (ex.Time < currentSessionStartTime) return false;
 
-			// A losing trade starts the cooldown (not when the "loss" is just undoing a blocked entry)
-			bool isUndo = ex.Order != null && ex.Order.Name == BlockOrderName;
-			if (netTradePnl < 0 && CooldownMinutes > 0 && !isUndo)
+			sessionNetPnlAll += netTradePnl;
+
+			// Window-only counting: a trade opened outside this chart's window is not counted
+			// and starts no cooldown. It can still matter for whole-session dollar limits.
+			if (WindowScoped && !IsInWindowAt(tradeOpenTime))
+				return EvaluateLimitsLocked(accR, accU);
+
+			// A losing trade starts the cooldown
+			if (netTradePnl < 0 && CooldownMinutes > 0)
 			{
 				DateTime until = ex.Time.AddMinutes(CooldownMinutes);
 				if (until > cooldownUntil) cooldownUntil = until;
@@ -616,7 +515,15 @@ namespace NinjaTrader.NinjaScript.Indicators.icPA
 		// The limit latches until the next session. Also computes the early-warning text.
 		private bool EvaluateLimitsLocked(double accR, double accU)
 		{
-			double realized = UseAccountWidePnl ? accR : sessionNetPnl;
+			// Per-window dollar limits use only counted (in-window) trades; whole-session uses all.
+			double realized;
+			if (UseAccountWidePnl)
+				realized = accR;
+			else if (WindowScoped && DollarLimitsScope == icPATL_DollarScope.WholeSession)
+				realized = sessionNetPnlAll;
+			else
+				realized = sessionNetPnl;
+
 			double unrealized;
 
 			if (UseAccountWidePnl)
@@ -690,81 +597,21 @@ namespace NinjaTrader.NinjaScript.Indicators.icPA
 			consecWins = 0;
 			consecLosses = 0;
 			sessionNetPnl = 0.0;
+			sessionNetPnlAll = 0.0;
 			limitReached = false;
 			limitKind = LimitKind.None;
 			cooldownUntil = DateTime.MinValue;
 			displayWarning = "";
-			cancelledOrderIds.Clear();
 		}
 
 		// -------------------------------------------------------------
-		// ENFORCEMENT
+		// ALERTS
 		// -------------------------------------------------------------
-		private const string BlockOrderName = "icPATL_Undo";
-
 		private void OnLimitTriggered()
 		{
 			// Alert only. Hitting the limit never closes a position you are already in.
 			try { PlaySound(NinjaTrader.Core.Globals.InstallDir + @"\sounds\Alert2.wav"); }
 			catch { }
-		}
-
-		// Offsets ONLY the quantity a blocked entry just added. Existing positions are left alone.
-		private void UndoBlockedFill(Execution ex, int qty, bool longExposure, string reason)
-		{
-			if (myAccount == null || qty <= 0) return;
-
-			// Several charts can track the same account and instrument: undo each fill once
-			lock (undoLock)
-			{
-				if (!UndoneFillKeys.Add(myAccount.Name + "|" + ex.ExecutionId)) return;
-			}
-
-			try
-			{
-				// Stop any unfilled remainder of the blocked order first
-				if (ex.Order != null && !Order.IsTerminalState(ex.Order.OrderState))
-					myAccount.Cancel(new[] { ex.Order });
-
-				OrderAction action = longExposure ? OrderAction.Sell : OrderAction.BuyToCover;
-				Order undo = myAccount.CreateOrder(ex.Instrument, action, OrderType.Market, OrderEntry.Automated,
-					TimeInForce.Day, qty, 0, 0, string.Empty, BlockOrderName, NinjaTrader.Core.Globals.MaxDate, null);
-				myAccount.Submit(new[] { undo });
-
-				Print(string.Format("{0}{1} - submitted {2} {3} {4} to undo it. Any position you already held is unchanged.",
-					LogPrefix, reason, action, qty, ex.Instrument.FullName));
-			}
-			catch (Exception e)
-			{
-				Print(LogPrefix + "failed to undo blocked entry - " + e.Message);
-			}
-		}
-
-		private bool IsPositionReducing(Order o)
-		{
-			if (myAccount == null) return false;
-
-			Position pos = null;
-			lock (myAccount.Positions)
-			{
-				foreach (Position p in myAccount.Positions)
-				{
-					if (p.Instrument == o.Instrument)
-					{
-						pos = p;
-						break;
-					}
-				}
-			}
-
-			if (pos == null || pos.MarketPosition == MarketPosition.Flat) return false;
-
-			bool isSell = o.OrderAction == OrderAction.Sell || o.OrderAction == OrderAction.SellShort;
-
-			if (pos.MarketPosition == MarketPosition.Long && isSell) return o.Quantity <= pos.Quantity;
-			if (pos.MarketPosition == MarketPosition.Short && !isSell) return o.Quantity <= pos.Quantity;
-
-			return false;
 		}
 
 		// -------------------------------------------------------------
@@ -822,39 +669,38 @@ namespace NinjaTrader.NinjaScript.Indicators.icPA
 		// Current time expressed in the trade window's time zone
 		private DateTime GetWindowNow()
 		{
-			DateTime now = PlatformNow();
-			if (windowTz == null) return now;
+			return ToWindowTime(PlatformNow());
+		}
+
+		// Converts a platform time (NinjaTrader's time zone, e.g. an execution time) to the window time zone
+		private DateTime ToWindowTime(DateTime platformTime)
+		{
+			if (windowTz == null) return platformTime;
 
 			try
 			{
 				TimeZoneInfo source = NinjaTrader.Core.Globals.GeneralOptions.TimeZoneInfo;
-				return TimeZoneInfo.ConvertTime(DateTime.SpecifyKind(now, DateTimeKind.Unspecified), source, windowTz);
+				return TimeZoneInfo.ConvertTime(DateTime.SpecifyKind(platformTime, DateTimeKind.Unspecified), source, windowTz);
 			}
 			catch
 			{
-				return now;
+				return platformTime;
 			}
 		}
 
-		private bool IsInCooldown()
+		// Was this platform time inside the trade window?
+		private bool IsInWindowAt(DateTime platformTime)
 		{
-			if (CooldownMinutes <= 0) return false;
-			DateTime until;
-			lock (stateLock) { until = cooldownUntil; }
-			return until > PlatformNow();
+			if (!EnableTradeWindow) return true;
+			if (platformTime == DateTime.MinValue) return false;
+			TimeSpan unused;
+			return !IsOutsideWindow(ToWindowTime(platformTime), out unused);
 		}
 
 		private static string FormatClock(TimeSpan t)
 		{
 			int secs = Math.Max(0, (int)Math.Ceiling(t.TotalSeconds));
 			return string.Format("{0}:{1:00}", secs / 60, secs % 60);
-		}
-
-		private bool IsWindowClosedNow()
-		{
-			if (!EnableTradeWindow) return false;
-			TimeSpan unused;
-			return IsOutsideWindow(GetWindowNow(), out unused);
 		}
 
 		private bool IsOutsideWindow(DateTime currentTime, out TimeSpan timeUntilStart)
@@ -1150,7 +996,7 @@ namespace NinjaTrader.NinjaScript.Indicators.icPA
 				Visibility = Visibility.Collapsed
 			};
 
-			// Dark "filter screen" over the chart area, shown when trading is blocked.
+			// Dark "filter screen" over the chart area, shown with the on-chart stop messages.
 			// Clicks pass through, so the chart stays usable underneath.
 			SolidColorBrush dimBrush = new SolidColorBrush(Colors.Black);
 			dimBrush.Opacity = Math.Max(10, Math.Min(95, DimOpacity)) / 100.0;
@@ -1165,6 +1011,12 @@ namespace NinjaTrader.NinjaScript.Indicators.icPA
 			Grid.SetColumn(dimOverlay, Grid.GetColumn(ChartControl));
 			Grid.SetRowSpan(dimOverlay, Grid.GetRowSpan(ChartControl));
 			Grid.SetColumnSpan(dimOverlay, Grid.GetColumnSpan(ChartControl));
+
+			// The dashboard shares the chart's grid cell, so its offsets are measured from the chart itself
+			Grid.SetRow(dashboardBorder, Grid.GetRow(ChartControl));
+			Grid.SetColumn(dashboardBorder, Grid.GetColumn(ChartControl));
+			Grid.SetRowSpan(dashboardBorder, Grid.GetRowSpan(ChartControl));
+			Grid.SetColumnSpan(dashboardBorder, Grid.GetColumnSpan(ChartControl));
 
 			ApplyDashboardAlignment();
 			chartGrid.Children.Add(dimOverlay);			// bottom: dims the chart
@@ -1265,9 +1117,14 @@ namespace NinjaTrader.NinjaScript.Indicators.icPA
 			return Math.Max(210.0, DashboardFontSize * 19.0);
 		}
 
+		// Gap between the dashboard and the bottom edge of the price panel (above the time axis)
+		private const double BottomGap = 30.0;
+
 		private void ApplyDashboardAlignment()
 		{
 			if (dashboardBorder == null) return;
+
+			double bottom = PricePanelBottomInset() + BottomGap;
 
 			switch (BoxLocation)
 			{
@@ -1289,18 +1146,59 @@ namespace NinjaTrader.NinjaScript.Indicators.icPA
 				case icPATL_BoxPosition.BottomLeft:
 					dashboardBorder.HorizontalAlignment = HorizontalAlignment.Left;
 					dashboardBorder.VerticalAlignment = VerticalAlignment.Bottom;
-					dashboardBorder.Margin = new Thickness(10, 0, 0, 25);
+					dashboardBorder.Margin = new Thickness(10, 0, 0, bottom);
 					break;
 				case icPATL_BoxPosition.BottomCenter:
 					dashboardBorder.HorizontalAlignment = HorizontalAlignment.Center;
 					dashboardBorder.VerticalAlignment = VerticalAlignment.Bottom;
-					dashboardBorder.Margin = new Thickness(0, 0, 0, 25);
+					dashboardBorder.Margin = new Thickness(0, 0, 0, bottom);
 					break;
 				case icPATL_BoxPosition.BottomRight:
 					dashboardBorder.HorizontalAlignment = HorizontalAlignment.Right;
 					dashboardBorder.VerticalAlignment = VerticalAlignment.Bottom;
-					dashboardBorder.Margin = new Thickness(0, 0, 55, 25);
+					dashboardBorder.Margin = new Thickness(0, 0, 55, bottom);
 					break;
+			}
+		}
+
+		// Height of the area below the bottom price panel (the time axis), in WPF units.
+		// Anchoring to the panel keeps the dashboard aligned with toolbars drawn inside the
+		// price panel, whatever the axis font size or Windows display scaling.
+		private double PricePanelBottomInset()
+		{
+			try
+			{
+				if (ChartControl == null || ChartControl.ChartPanels == null || ChartControl.ChartPanels.Count == 0)
+					return 0;
+
+				ChartPanel last = ChartControl.ChartPanels[ChartControl.ChartPanels.Count - 1];
+				double controlHeight = ChartControl.ActualHeight;
+				double panelBottom = -1;
+
+				// Preferred: ask WPF where the panel ends, if the panel is a WPF element
+				FrameworkElement fe = ((object)last) as FrameworkElement;
+				if (fe != null && fe.ActualHeight > 0)
+				{
+					try { panelBottom = fe.TranslatePoint(new Point(0, fe.ActualHeight), ChartControl).Y; }
+					catch { panelBottom = -1; }
+				}
+
+				// Fallback: the panel's own coordinates (device pixels), converted to WPF units
+				if (panelBottom < 0)
+				{
+					double scale = 1.0;
+					PresentationSource src = PresentationSource.FromVisual(ChartControl);
+					if (src != null && src.CompositionTarget != null && src.CompositionTarget.TransformToDevice.M22 > 0)
+						scale = src.CompositionTarget.TransformToDevice.M22;
+					panelBottom = (last.Y + last.H) / scale;
+				}
+
+				double inset = controlHeight - panelBottom;
+				return (inset > 0 && inset < controlHeight / 2) ? inset : 0;
+			}
+			catch
+			{
+				return 0;
 			}
 		}
 
@@ -1468,8 +1366,6 @@ namespace NinjaTrader.NinjaScript.Indicators.icPA
 
 			if (triggered) OnLimitTriggered();
 
-			SweepBlockedOrders();
-
 			// --- Trade window ---
 			TimeSpan timeUntilStart = TimeSpan.Zero;
 			bool outsideWindow = EnableTradeWindow && IsOutsideWindow(GetWindowNow(), out timeUntilStart);
@@ -1501,8 +1397,17 @@ namespace NinjaTrader.NinjaScript.Indicators.icPA
 				lastWarningSounded = "";
 			}
 
+			// With window-only counting, once this chart's window is closed it shows "Window closed"
+			// instead of a limit or cooldown message (counters stay frozen until the next session).
+			bool scoped = WindowScoped;
+			bool scopedClosed = scoped && outsideWindow;
+
 			// --- Header / status ---
-			if (limit)
+			if (scopedClosed)
+			{
+				SetHeader(HeaderTitle(), limit ? "Window closed \u00B7 limit hit" : "Window closed", pal.Muted, pal.Muted, Brushes.Transparent);
+			}
+			else if (limit)
 			{
 				if (kind == LimitKind.ProfitTarget)
 					SetHeader(HeaderTitle(), "Target reached", pal.Positive, pal.Positive, pal.HeaderPositive);
@@ -1525,13 +1430,13 @@ namespace NinjaTrader.NinjaScript.Indicators.icPA
 			// --- Footer info (computed first so it is part of the change check) ---
 			string windowInfo;
 			if (!EnableTradeWindow)
-				windowInfo = "Window off";
+				windowInfo = "Off";
 			else if (outsideWindow)
 				windowInfo = "Opens in " + FormatSpan(timeUntilStart);
 			else
 				windowInfo = "Open until " + EndTime.ToString("HH:mm") + tzSuffix;
 
-			bool anyBlocking = AnyEntryBlockingEnabled();
+			bool dollarPerWindow = scoped && !UseAccountWidePnl && DollarLimitsScope == icPATL_DollarScope.PerWindow;
 
 			// --- Body (rebuilt only when a displayed value changes) ---
 			bodyPanel.Visibility = isCompact ? Visibility.Collapsed : Visibility.Visible;
@@ -1541,7 +1446,7 @@ namespace NinjaTrader.NinjaScript.Indicators.icPA
 				string bodyKey = string.Concat(
 					trades.ToString(), "|", wins.ToString(), "|", losses.ToString(), "|",
 					FormatMoney(realized), "|", FormatMoney(unrealized), "|", FormatMoney(lossUsed), "|",
-					windowInfo, "|", anyBlocking ? "1" : "0");
+					windowInfo);
 
 				if (bodyKey != lastBodyKey)
 				{
@@ -1551,7 +1456,7 @@ namespace NinjaTrader.NinjaScript.Indicators.icPA
 					if (ActiveLimitMode != icPATL_LimitMode.Dollar)
 					{
 						bodyPanel.Children.Add(MakeDivider());
-						StackPanel s = MakeSection("Trades");
+						StackPanel s = MakeSection(scoped ? "Trades in window" : "Trades");
 						Brush takenBrush = CountBrush(trades, MaxTotalTrades);
 						s.Children.Add(MakeRow("Taken", trades + " / " + MaxTotalTrades, takenBrush));
 						s.Children.Add(MakeBar((double)trades / MaxTotalTrades, takenBrush == pal.Strong ? pal.Accent : takenBrush));
@@ -1565,8 +1470,9 @@ namespace NinjaTrader.NinjaScript.Indicators.icPA
 					if (ActiveLimitMode != icPATL_LimitMode.Quantity)
 					{
 						bodyPanel.Children.Add(MakeDivider());
-						StackPanel s = MakeSection("P&L");
-						s.Children.Add(MakeRow(UseAccountWidePnl ? "Account realized" : "Realized", FormatMoney(realized), PnlBrush(realized)));
+						StackPanel s = MakeSection(dollarPerWindow ? "P&L in window" : "P&L");
+						string realizedLabel = UseAccountWidePnl ? "Account realized" : (scoped && !dollarPerWindow ? "Session realized" : "Realized");
+						s.Children.Add(MakeRow(realizedLabel, FormatMoney(realized), PnlBrush(realized)));
 						// Open P&L is informational. Amber if closing now would breach the max daily loss.
 						Brush openBrush = (unrealized < 0 && realized + unrealized <= -MaxDailyLoss) ? pal.Warning : PnlBrush(unrealized);
 						s.Children.Add(MakeRow("Open", FormatMoney(unrealized), openBrush));
@@ -1584,9 +1490,9 @@ namespace NinjaTrader.NinjaScript.Indicators.icPA
 						bodyPanel.Children.Add(s);
 					}
 
-					// Footer: enforcement + window state
+					// Footer: trade window state
 					bodyPanel.Children.Add(MakeDivider());
-					UIElement footer = MakeRow(anyBlocking ? "Blocking on" : "Blocking off", windowInfo,
+					UIElement footer = MakeRow(scoped ? "Window (counting)" : "Trade window", windowInfo,
 						pal.Muted, pal.Muted, DashboardFontSize - 1, FontWeights.Normal);
 					((FrameworkElement)footer).Margin = new Thickness(10, 6, 10, 7);
 					bodyPanel.Children.Add(footer);
@@ -1594,7 +1500,26 @@ namespace NinjaTrader.NinjaScript.Indicators.icPA
 			}
 
 			// --- Centre message ---
-			if (limit)
+			if (scopedClosed)
+			{
+				// This chart's window is over (or not yet open): no limit / cooldown message here
+				if (timeUntilStart.TotalMinutes > 1)
+				{
+					centerText.Text = string.Format("WINDOW CLOSED\nOpens at {0:HH:mm}{1} \u2014 in {2}",
+						StartTime, tzSuffix, FormatSpan(timeUntilStart));
+					centerText.Foreground = pal.Muted;
+					centerText.FontSize = 30;
+					centerText.Visibility = tabSelected ? Visibility.Visible : Visibility.Collapsed;
+
+					if (dimOverlay != null && DimChartOnLimit && tabSelected)
+						dimOverlay.Visibility = Visibility.Visible;
+				}
+				else
+				{
+					centerText.Visibility = Visibility.Collapsed;
+				}
+			}
+			else if (limit)
 			{
 				switch (kind)
 				{
@@ -1652,7 +1577,7 @@ namespace NinjaTrader.NinjaScript.Indicators.icPA
 		// ---------------- 1. General ----------------
 		[NinjaScriptProperty]
 		[TypeConverter(typeof(NinjaTrader.NinjaScript.AccountNameConverter))]
-		[Display(Name = "Account Name", Description = "The account whose fills are tracked (and whose new entry orders are blocked when blocking is on).", GroupName = "1. General", Order = 1)]
+		[Display(Name = "Account Name", Description = "The account whose fills are tracked.", GroupName = "1. General", Order = 1)]
 		public string AccountName { get; set; }
 
 		[NinjaScriptProperty]
@@ -1660,10 +1585,12 @@ namespace NinjaTrader.NinjaScript.Indicators.icPA
 		public icPATL_LimitMode ActiveLimitMode { get; set; }
 
 		[NinjaScriptProperty]
+		[RefreshProperties(RefreshProperties.All)]
 		[Display(Name = "Use Account-Wide PnL", Description = "Off: P&L from this instrument's fills this session. On: the account's total realized P&L (all instruments, NinjaTrader's reset schedule). Limits always use realized (closed-trade) P&L.", GroupName = "1. General", Order = 3)]
 		public bool UseAccountWidePnl { get; set; }
 
 		[NinjaScriptProperty]
+		[RefreshProperties(RefreshProperties.All)]
 		[Display(Name = "Enable Trade Window", Description = "Only allow trading between the start and end time.", GroupName = "1. General", Order = 4)]
 		public bool EnableTradeWindow { get; set; }
 
@@ -1682,16 +1609,13 @@ namespace NinjaTrader.NinjaScript.Indicators.icPA
 		public icPATL_WindowTimeZone WindowTimeZone { get; set; }
 
 		[NinjaScriptProperty]
-		[Display(Name = "Block Entries After Limit", Description = "Once the daily limit is hit, cancel new entry orders for the rest of the session. A market entry that fills before it can be cancelled is immediately offset (costs commission and slippage). Positions you already hold are never closed.", GroupName = "1. General", Order = 8)]
-		public bool BlockEntriesAfterLimit { get; set; }
+		[RefreshProperties(RefreshProperties.All)]
+		[Display(Name = "Count Only Trades In Window", Description = "Only count trades opened inside this chart's trade window (trade count, streaks, cooldown and, per the scope below, dollar limits). Lets two charts on the same instrument run separate rules in different windows. After the window ends the chart shows 'Window closed'. Shown when the trade window is enabled.", GroupName = "1. General", Order = 8)]
+		public bool CountOnlyTradesInWindow { get; set; }
 
 		[NinjaScriptProperty]
-		[Display(Name = "Block Entries Outside Window", Description = "Outside the trade window, cancel new entry orders. A market entry that fills before it can be cancelled is immediately offset (costs commission and slippage). Positions you already hold are never closed. Needs the trade window enabled.", GroupName = "1. General", Order = 9)]
-		public bool BlockEntriesOutsideWindow { get; set; }
-
-		[NinjaScriptProperty]
-		[Display(Name = "Block Entries During Cooldown", Description = "During the cooldown after a loss, cancel new entry orders. A market entry that fills before it can be cancelled is immediately offset (costs commission and slippage). Positions you already hold are never closed. Needs Cooldown Minutes above 0.", GroupName = "1. General", Order = 10)]
-		public bool BlockEntriesDuringCooldown { get; set; }
+		[Display(Name = "Dollar Limits Scope", Description = "PerWindow: max daily loss and profit target count only this window's trades. WholeSession: they count every trade closed this session. Shown when Count Only Trades In Window is on and Use Account-Wide PnL is off.", GroupName = "1. General", Order = 9)]
+		public icPATL_DollarScope DollarLimitsScope { get; set; }
 
 		// ---------------- 2. Visuals (no NinjaScriptProperty: keeps the indicator label short) ----------------
 		[Display(Name = "Show Dashboard Box", Description = "Toggle the dashboard on or off.", GroupName = "2. Visuals", Order = 1)]
@@ -1736,11 +1660,11 @@ namespace NinjaTrader.NinjaScript.Indicators.icPA
 		[Display(Name = "Background Opacity", Description = "Dashboard background opacity in % (text stays fully opaque).", GroupName = "2. Visuals", Order = 8)]
 		public int BoxOpacity { get; set; }
 
-		[Display(Name = "Dim Chart When Blocked", Description = "Darken the chart behind the on-chart message when the daily limit is reached, during a cooldown, or outside the trade window.", GroupName = "2. Visuals", Order = 9)]
+		[Display(Name = "Dim Chart Behind Message", Description = "Darken the chart behind the on-chart message when a limit is reached, during a cooldown, or outside the trade window.", GroupName = "2. Visuals", Order = 9)]
 		public bool DimChartOnLimit { get; set; }
 
 		[Range(10, 95)]
-		[Display(Name = "Dim Opacity", Description = "How dark the chart gets when trading is blocked (%).", GroupName = "2. Visuals", Order = 10)]
+		[Display(Name = "Dim Opacity", Description = "How dark the chart gets behind the on-chart message (%).", GroupName = "2. Visuals", Order = 10)]
 		public int DimOpacity { get; set; }
 
 		// ---------------- 3. Offsets & Thresholds ----------------
@@ -1791,4 +1715,97 @@ namespace NinjaTrader.NinjaScript.Indicators.icPA
 		public bool PlayWarningSound { get; set; }
 		#endregion
 	}
+
+	// Hides settings that don't apply, so the panel only shows what is in effect.
+	// Works with [RefreshProperties(RefreshProperties.All)] on the switches that change visibility.
+	// Hidden settings keep their saved values; the code ignores them where they don't apply.
+	public class icPATradeLimiterConverter : IndicatorBaseConverter
+	{
+		public override PropertyDescriptorCollection GetProperties(ITypeDescriptorContext context, object component, Attribute[] attrs)
+		{
+			icPATradeLimiter indicator = component as icPATradeLimiter;
+
+			PropertyDescriptorCollection original = base.GetPropertiesSupported(context)
+				? base.GetProperties(context, component, attrs)
+				: TypeDescriptor.GetProperties(component, attrs);
+
+			if (indicator == null || original == null)
+				return original;
+
+			bool window = indicator.EnableTradeWindow;
+			bool scoped = window && indicator.CountOnlyTradesInWindow;
+
+			PropertyDescriptorCollection adjusted = new PropertyDescriptorCollection(null);
+			foreach (PropertyDescriptor pd in original)
+			{
+				if (pd.Name == "CountOnlyTradesInWindow" && !window) continue;
+				if (pd.Name == "DollarLimitsScope" && (!scoped || indicator.UseAccountWidePnl)) continue;
+				adjusted.Add(pd);
+			}
+
+			return adjusted;
+		}
+
+		public override bool GetPropertiesSupported(ITypeDescriptorContext context)
+		{
+			return true;
+		}
+	}
 }
+
+#region NinjaScript generated code. Neither change nor remove.
+
+namespace NinjaTrader.NinjaScript.Indicators
+{
+	public partial class Indicator : NinjaTrader.Gui.NinjaScript.IndicatorRenderBase
+	{
+		private icPA.icPATradeLimiter[] cacheicPATradeLimiter;
+		public icPA.icPATradeLimiter icPATradeLimiter(string accountName, icPATL_LimitMode activeLimitMode, bool useAccountWidePnl, bool enableTradeWindow, DateTime startTime, DateTime endTime, icPATL_WindowTimeZone windowTimeZone, bool countOnlyTradesInWindow, icPATL_DollarScope dollarLimitsScope, int maxTotalTrades, int maxConsecutiveWins, int maxConsecutiveLosses, double maxDailyLoss, double dailyProfitTarget, int cooldownMinutes, bool warnOneFromLimit, int warnAtLossPercent)
+		{
+			return icPATradeLimiter(Input, accountName, activeLimitMode, useAccountWidePnl, enableTradeWindow, startTime, endTime, windowTimeZone, countOnlyTradesInWindow, dollarLimitsScope, maxTotalTrades, maxConsecutiveWins, maxConsecutiveLosses, maxDailyLoss, dailyProfitTarget, cooldownMinutes, warnOneFromLimit, warnAtLossPercent);
+		}
+
+		public icPA.icPATradeLimiter icPATradeLimiter(ISeries<double> input, string accountName, icPATL_LimitMode activeLimitMode, bool useAccountWidePnl, bool enableTradeWindow, DateTime startTime, DateTime endTime, icPATL_WindowTimeZone windowTimeZone, bool countOnlyTradesInWindow, icPATL_DollarScope dollarLimitsScope, int maxTotalTrades, int maxConsecutiveWins, int maxConsecutiveLosses, double maxDailyLoss, double dailyProfitTarget, int cooldownMinutes, bool warnOneFromLimit, int warnAtLossPercent)
+		{
+			if (cacheicPATradeLimiter != null)
+				for (int idx = 0; idx < cacheicPATradeLimiter.Length; idx++)
+					if (cacheicPATradeLimiter[idx] != null && cacheicPATradeLimiter[idx].AccountName == accountName && cacheicPATradeLimiter[idx].ActiveLimitMode == activeLimitMode && cacheicPATradeLimiter[idx].UseAccountWidePnl == useAccountWidePnl && cacheicPATradeLimiter[idx].EnableTradeWindow == enableTradeWindow && cacheicPATradeLimiter[idx].StartTime == startTime && cacheicPATradeLimiter[idx].EndTime == endTime && cacheicPATradeLimiter[idx].WindowTimeZone == windowTimeZone && cacheicPATradeLimiter[idx].CountOnlyTradesInWindow == countOnlyTradesInWindow && cacheicPATradeLimiter[idx].DollarLimitsScope == dollarLimitsScope && cacheicPATradeLimiter[idx].MaxTotalTrades == maxTotalTrades && cacheicPATradeLimiter[idx].MaxConsecutiveWins == maxConsecutiveWins && cacheicPATradeLimiter[idx].MaxConsecutiveLosses == maxConsecutiveLosses && cacheicPATradeLimiter[idx].MaxDailyLoss == maxDailyLoss && cacheicPATradeLimiter[idx].DailyProfitTarget == dailyProfitTarget && cacheicPATradeLimiter[idx].CooldownMinutes == cooldownMinutes && cacheicPATradeLimiter[idx].WarnOneFromLimit == warnOneFromLimit && cacheicPATradeLimiter[idx].WarnAtLossPercent == warnAtLossPercent && cacheicPATradeLimiter[idx].EqualsInput(input))
+						return cacheicPATradeLimiter[idx];
+			return CacheIndicator<icPA.icPATradeLimiter>(new icPA.icPATradeLimiter(){ AccountName = accountName, ActiveLimitMode = activeLimitMode, UseAccountWidePnl = useAccountWidePnl, EnableTradeWindow = enableTradeWindow, StartTime = startTime, EndTime = endTime, WindowTimeZone = windowTimeZone, CountOnlyTradesInWindow = countOnlyTradesInWindow, DollarLimitsScope = dollarLimitsScope, MaxTotalTrades = maxTotalTrades, MaxConsecutiveWins = maxConsecutiveWins, MaxConsecutiveLosses = maxConsecutiveLosses, MaxDailyLoss = maxDailyLoss, DailyProfitTarget = dailyProfitTarget, CooldownMinutes = cooldownMinutes, WarnOneFromLimit = warnOneFromLimit, WarnAtLossPercent = warnAtLossPercent }, input, ref cacheicPATradeLimiter);
+		}
+	}
+}
+
+namespace NinjaTrader.NinjaScript.MarketAnalyzerColumns
+{
+	public partial class MarketAnalyzerColumn : MarketAnalyzerColumnBase
+	{
+		public Indicators.icPA.icPATradeLimiter icPATradeLimiter(string accountName, icPATL_LimitMode activeLimitMode, bool useAccountWidePnl, bool enableTradeWindow, DateTime startTime, DateTime endTime, icPATL_WindowTimeZone windowTimeZone, bool countOnlyTradesInWindow, icPATL_DollarScope dollarLimitsScope, int maxTotalTrades, int maxConsecutiveWins, int maxConsecutiveLosses, double maxDailyLoss, double dailyProfitTarget, int cooldownMinutes, bool warnOneFromLimit, int warnAtLossPercent)
+		{
+			return indicator.icPATradeLimiter(Input, accountName, activeLimitMode, useAccountWidePnl, enableTradeWindow, startTime, endTime, windowTimeZone, countOnlyTradesInWindow, dollarLimitsScope, maxTotalTrades, maxConsecutiveWins, maxConsecutiveLosses, maxDailyLoss, dailyProfitTarget, cooldownMinutes, warnOneFromLimit, warnAtLossPercent);
+		}
+
+		public Indicators.icPA.icPATradeLimiter icPATradeLimiter(ISeries<double> input , string accountName, icPATL_LimitMode activeLimitMode, bool useAccountWidePnl, bool enableTradeWindow, DateTime startTime, DateTime endTime, icPATL_WindowTimeZone windowTimeZone, bool countOnlyTradesInWindow, icPATL_DollarScope dollarLimitsScope, int maxTotalTrades, int maxConsecutiveWins, int maxConsecutiveLosses, double maxDailyLoss, double dailyProfitTarget, int cooldownMinutes, bool warnOneFromLimit, int warnAtLossPercent)
+		{
+			return indicator.icPATradeLimiter(input, accountName, activeLimitMode, useAccountWidePnl, enableTradeWindow, startTime, endTime, windowTimeZone, countOnlyTradesInWindow, dollarLimitsScope, maxTotalTrades, maxConsecutiveWins, maxConsecutiveLosses, maxDailyLoss, dailyProfitTarget, cooldownMinutes, warnOneFromLimit, warnAtLossPercent);
+		}
+	}
+}
+
+namespace NinjaTrader.NinjaScript.Strategies
+{
+	public partial class Strategy : NinjaTrader.Gui.NinjaScript.StrategyRenderBase
+	{
+		public Indicators.icPA.icPATradeLimiter icPATradeLimiter(string accountName, icPATL_LimitMode activeLimitMode, bool useAccountWidePnl, bool enableTradeWindow, DateTime startTime, DateTime endTime, icPATL_WindowTimeZone windowTimeZone, bool countOnlyTradesInWindow, icPATL_DollarScope dollarLimitsScope, int maxTotalTrades, int maxConsecutiveWins, int maxConsecutiveLosses, double maxDailyLoss, double dailyProfitTarget, int cooldownMinutes, bool warnOneFromLimit, int warnAtLossPercent)
+		{
+			return indicator.icPATradeLimiter(Input, accountName, activeLimitMode, useAccountWidePnl, enableTradeWindow, startTime, endTime, windowTimeZone, countOnlyTradesInWindow, dollarLimitsScope, maxTotalTrades, maxConsecutiveWins, maxConsecutiveLosses, maxDailyLoss, dailyProfitTarget, cooldownMinutes, warnOneFromLimit, warnAtLossPercent);
+		}
+
+		public Indicators.icPA.icPATradeLimiter icPATradeLimiter(ISeries<double> input , string accountName, icPATL_LimitMode activeLimitMode, bool useAccountWidePnl, bool enableTradeWindow, DateTime startTime, DateTime endTime, icPATL_WindowTimeZone windowTimeZone, bool countOnlyTradesInWindow, icPATL_DollarScope dollarLimitsScope, int maxTotalTrades, int maxConsecutiveWins, int maxConsecutiveLosses, double maxDailyLoss, double dailyProfitTarget, int cooldownMinutes, bool warnOneFromLimit, int warnAtLossPercent)
+		{
+			return indicator.icPATradeLimiter(input, accountName, activeLimitMode, useAccountWidePnl, enableTradeWindow, startTime, endTime, windowTimeZone, countOnlyTradesInWindow, dollarLimitsScope, maxTotalTrades, maxConsecutiveWins, maxConsecutiveLosses, maxDailyLoss, dailyProfitTarget, cooldownMinutes, warnOneFromLimit, warnAtLossPercent);
+		}
+	}
+}
+
+#endregion
