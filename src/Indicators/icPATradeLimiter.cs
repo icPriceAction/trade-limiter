@@ -2,7 +2,7 @@
 // Tool Name:    icPA - Trade Limiter
 // Class:        icPATradeLimiter
 // Category:     Indicator
-// Version:      3.0.0
+// Version:      3.1.0
 // Platform:     NinjaTrader 8.0+
 // Author:       Istvan Cebrian
 // Brand:        icPriceAction
@@ -14,10 +14,16 @@
 //               or repackaging is strictly prohibited. See LICENSE in official repository.
 //
 // Description:  Session discipline dashboard that counts your trades, win/loss streaks and
-//               realized P&L from the selected account's fills, warns before limits, and shows
+//               realized P&L from the Chart Trader account's fills, warns before limits, and shows
 //               clear on-chart stop messages. Visual and audible only: it never touches orders.
 //
 // Changelog:
+//   v3.1.0 (2026-12-23) - Tracks the account selected in this chart's Chart Trader and follows it
+//                           when you switch; each account gets its own counts and limits, rebuilt
+//                           from that account's fills. "Account Name" is now "Fallback Account",
+//                           used only when Chart Trader's account can't be read.
+//   v3.1.0 (2026-12-23) - New "Ignored Accounts": accounts on this list are not tracked and the
+//                           dashboard shows "Ignored, no limits".
 //   v3.0.0 (2026-12-22) - BREAKING: all order blocking removed (Block Entries After Limit, Block
 //                           Entries Outside Window, Block Entries During Cooldown). The tool is now
 //                           visual and audible only and never cancels or submits orders.
@@ -123,7 +129,18 @@ namespace NinjaTrader.NinjaScript.Indicators.icPA
 	{
 		private const string LogPrefix = "icPA Trade Limiter: ";
 
-		private Account myAccount;
+		// --- Account selection ---
+		private readonly object accountLock = new object();
+		private volatile Account myAccount;					// account being tracked (Chart Trader or fallback)
+		private Account fallbackAccount;					// from the Fallback Account setting
+		private Account subscribedAccount;					// guarded by accountLock
+		private volatile bool usingFallback = true;
+		private volatile bool isIgnored = false;
+		private volatile bool isLive = false;
+		private HashSet<string> ignoredNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+		private NinjaTrader.Gui.Tools.AccountSelector chartTraderSelector;	// UI-thread only
+		private DateTime nextSelectorSearch = DateTime.MinValue;			// UI-thread only
+		private static readonly System.Reflection.PropertyInfo DisplayNameProp = typeof(Account).GetProperty("DisplayName");
 		private SessionIterator sessionIterator;
 		private readonly object stateLock = new object();
 
@@ -157,7 +174,6 @@ namespace NinjaTrader.NinjaScript.Indicators.icPA
 		private volatile bool isTerminated = false;
 		private bool rebuildDone = false;
 		private bool isRebuilding = false;
-		private bool isSubscribed = false;
 		private TimeZoneInfo windowTz = null;
 		private readonly BoundedIdSet processedExecutionIds = new BoundedIdSet(20000);	// guarded by stateLock
 		private readonly List<Execution> pendingLiveFills = new List<Execution>();		// guarded by stateLock
@@ -187,9 +203,9 @@ namespace NinjaTrader.NinjaScript.Indicators.icPA
 		{
 			if (State == State.SetDefaults)
 			{
-				Description = "Session discipline dashboard: counts your trades, win/loss streaks and realized P&L from the selected account's own fills, warns before a limit is hit, adds an optional cooldown after a loss and an optional trade-time window (optionally counting only trades opened inside it, so several charts can each run their own window). Visual and audible only: it never cancels or submits orders.\r\n"
-                            + "\nDeveloped by Istvan Cebrian | https://icpriceaction.com\r"
-                            + "Support this free tool: https://buymeacoffee.com/icpriceaction";
+				Description									= @"Session discipline dashboard: counts your trades, win/loss streaks and realized P&L from the fills of the account selected in this chart's Chart Trader (each account tracked separately; Fallback Account is used only if Chart Trader's account can't be read), warns before a limit is hit, adds an optional cooldown after a loss and an optional trade-time window (optionally counting only trades opened inside it, so several charts can each run their own window).\n"
+                            								+ "\nDeveloped by Istvan Cebrian | https://icpriceaction.com\r"
+                         								   + "Support this free tool: https://buymeacoffee.com/icpriceaction";
 				Name										= "icPA - Trade Limiter";
 				Calculate									= Calculate.OnEachTick;
 				IsOverlay									= true;
@@ -200,6 +216,7 @@ namespace NinjaTrader.NinjaScript.Indicators.icPA
 
 				// 1. General
 				AccountName									= "Sim101";
+				IgnoredAccounts								= "";
 				ActiveLimitMode								= icPATL_LimitMode.Either;
 				UseAccountWidePnl							= false;
 				EnableTradeWindow							= false;
@@ -243,27 +260,45 @@ namespace NinjaTrader.NinjaScript.Indicators.icPA
 				pal = TlPalette.Build(DashboardTheme, BoxColor, FontColor, BoxOpacity);
 				windowTz = ResolveTimeZone(WindowTimeZone);
 				isCompact = StartCompact;
+
+				ignoredNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+				if (!string.IsNullOrEmpty(IgnoredAccounts))
+				{
+					foreach (string part in IgnoredAccounts.Split(new[] { ',', ';' }, StringSplitOptions.RemoveEmptyEntries))
+					{
+						string name = part.Trim();
+						if (name.Length > 0) ignoredNames.Add(name);
+					}
+				}
 			}
 			else if (State == State.DataLoaded)
 			{
-				myAccount = null;
+				// Start on the fallback account; the UI switches to Chart Trader's account once it is found
+				fallbackAccount = null;
 				lock (Account.All)
 				{
 					foreach (Account a in Account.All)
 					{
 						if (a.Name == AccountName)
 						{
-							myAccount = a;
+							fallbackAccount = a;
 							break;
 						}
 					}
 				}
 
+				lock (accountLock)
+				{
+					myAccount = fallbackAccount;
+					usingFallback = true;
+					isIgnored = IsIgnoredAccount(fallbackAccount);
+				}
+
 				sessionIterator = new SessionIterator(Bars);
 
 				// One-time prerequisite warnings (printed once per load, never per bar)
-				if (myAccount == null)
-					Print(LogPrefix + "account '" + AccountName + "' was not found. Nothing will be tracked until a valid Account Name is selected.");
+				if (fallbackAccount == null)
+					Print(LogPrefix + "fallback account '" + AccountName + "' was not found. The account selected in Chart Trader is used once it can be read.");
 
 				if (Calculate == Calculate.OnBarClose)
 					Print(LogPrefix + "Calculate is set to 'On bar close'. Limits still work from fills, but Open P&L and the session reset only update when a bar closes. 'On each tick' is recommended.");
@@ -285,10 +320,13 @@ namespace NinjaTrader.NinjaScript.Indicators.icPA
 				// Stops account callbacks and the UI timer from acting after removal
 				isTerminated = true;
 
-				if (myAccount != null && isSubscribed)
+				lock (accountLock)
 				{
-					myAccount.ExecutionUpdate -= OnAccountExecutionUpdate;
-					isSubscribed = false;
+					if (subscribedAccount != null)
+					{
+						subscribedAccount.ExecutionUpdate -= OnAccountExecutionUpdate;
+						subscribedAccount = null;
+					}
 				}
 
 				Dispatcher d = ChartControl != null ? ChartControl.Dispatcher : uiDispatcher;
@@ -329,24 +367,36 @@ namespace NinjaTrader.NinjaScript.Indicators.icPA
 		// -------------------------------------------------------------
 		private void StartLiveTracking()
 		{
-			if (myAccount == null)
+			lock (accountLock)
+			{
+				isLive = true;
+				StartTrackingLocked();
+			}
+		}
+
+		// Subscribes to the current account and rebuilds today's state from its fills (accountLock held)
+		private void StartTrackingLocked()
+		{
+			Account acct = myAccount;
+			if (acct == null || isIgnored)
 			{
 				isReady = true;
+				RequestUiRefresh();
 				return;
 			}
 
 			// Subscribe first; any fill arriving during the rebuild is queued, not processed early.
-			myAccount.ExecutionUpdate += OnAccountExecutionUpdate;
-			isSubscribed = true;
+			acct.ExecutionUpdate += OnAccountExecutionUpdate;
+			subscribedAccount = acct;
 
 			string master = Instrument.MasterInstrument.Name;
 			List<Execution> snapshot;
-			lock (myAccount.Executions)
+			lock (acct.Executions)
 			{
 				// All of today's known fills for this instrument. Fills before the session open
 				// only seed the position math (so a carried position closes correctly);
-				// they are not counted as session trades. Runs once (stable time ordering).
-				snapshot = myAccount.Executions
+				// they are not counted as session trades. Runs once per account (stable time ordering).
+				snapshot = acct.Executions
 					.Where(e => e.Instrument != null && e.Instrument.MasterInstrument.Name == master)
 					.OrderBy(e => e.Time)
 					.ToList();
@@ -376,6 +426,72 @@ namespace NinjaTrader.NinjaScript.Indicators.icPA
 			RequestUiRefresh();
 		}
 
+		// Switches tracking to another account. Its counts are rebuilt from its own fills,
+		// so every account keeps its own trades, streaks, P&L, cooldown and limits.
+		private void ActivateAccount(Account account, bool fromChartTrader)
+		{
+			lock (accountLock)
+			{
+				if (isTerminated) return;
+
+				bool accountChanged = !ReferenceEquals(account, myAccount);
+				bool sourceChanged = usingFallback == fromChartTrader;
+				if (!accountChanged && !sourceChanged) return;
+
+				usingFallback = !fromChartTrader;
+
+				if (account != null)
+					Print(string.Format("{0}tracking account '{1}' ({2}){3}.", LogPrefix, AccountLabel(account),
+						fromChartTrader ? "from Chart Trader" : "fallback: Chart Trader account not found",
+						IsIgnoredAccount(account) ? " - ignored, no limits" : ""));
+
+				if (!accountChanged)
+				{
+					RequestUiRefresh();	// only the "(fallback)" label changes
+					return;
+				}
+
+				if (subscribedAccount != null)
+				{
+					subscribedAccount.ExecutionUpdate -= OnAccountExecutionUpdate;
+					subscribedAccount = null;
+				}
+
+				isReady = false;
+				lock (stateLock) { ResetAllLocked(); }
+
+				myAccount = account;
+				isIgnored = IsIgnoredAccount(account);
+
+				if (isLive)
+					StartTrackingLocked();
+				else
+					RequestUiRefresh();
+			}
+		}
+
+		private bool IsIgnoredAccount(Account a)
+		{
+			if (a == null || ignoredNames == null || ignoredNames.Count == 0) return false;
+			return ignoredNames.Contains(a.Name) || ignoredNames.Contains(AccountLabel(a));
+		}
+
+		// The account's display name (as shown in NinjaTrader) when the platform has one, else its name
+		private static string AccountLabel(Account a)
+		{
+			if (a == null) return "";
+			if (DisplayNameProp != null)
+			{
+				try
+				{
+					string dn = DisplayNameProp.GetValue(a, null) as string;
+					if (!string.IsNullOrEmpty(dn)) return dn;
+				}
+				catch { }
+			}
+			return a.Name;
+		}
+
 		// -------------------------------------------------------------
 		// ACCOUNT EVENTS (fire on a non-UI, non-NinjaScript thread)
 		// -------------------------------------------------------------
@@ -385,6 +501,7 @@ namespace NinjaTrader.NinjaScript.Indicators.icPA
 
 			Execution ex = e.Execution;
 			if (ex == null || ex.Instrument == null) return;
+			if (!ReferenceEquals(ex.Account, myAccount)) return;	// a fill from an account we just switched away from
 			if (ex.Instrument.MasterInstrument.Name != Instrument.MasterInstrument.Name) return;
 
 			double accR, accU;
@@ -590,6 +707,23 @@ namespace NinjaTrader.NinjaScript.Indicators.icPA
 			return false;
 		}
 
+		// Clears everything, including the open position, before tracking another account
+		private void ResetAllLocked()
+		{
+			ResetSessionCountersLocked();
+			currentQty = 0;
+			avgPrice = 0.0;
+			posGrossPnl = 0.0;
+			posCommission = 0.0;
+			posOpenTime = DateTime.MinValue;
+			processedExecutionIds.Clear();
+			pendingLiveFills.Clear();
+			rebuildDone = false;
+			displayRealized = 0.0;
+			displayUnrealized = 0.0;
+			displayLossUsed = 0.0;
+		}
+
 		private void ResetSessionCountersLocked()
 		{
 			// Open position (currentQty / avgPrice / commissions) deliberately carries over.
@@ -732,10 +866,11 @@ namespace NinjaTrader.NinjaScript.Indicators.icPA
 			unrealized = 0.0;
 
 			// Read outside stateLock to avoid lock-ordering issues with NinjaTrader's internals
-			if (UseAccountWidePnl && myAccount != null)
+			Account acct = myAccount;	// read once: the tracked account can change on the UI thread
+			if (UseAccountWidePnl && acct != null)
 			{
-				realized = myAccount.Get(AccountItem.RealizedProfitLoss, Currency.UsDollar);
-				unrealized = myAccount.Get(AccountItem.UnrealizedProfitLoss, Currency.UsDollar);
+				realized = acct.Get(AccountItem.RealizedProfitLoss, Currency.UsDollar);
+				unrealized = acct.Get(AccountItem.UnrealizedProfitLoss, Currency.UsDollar);
 			}
 		}
 
@@ -1034,6 +1169,7 @@ namespace NinjaTrader.NinjaScript.Indicators.icPA
 			uiTimer.Tick += OnUiTimerTick;
 			uiTimer.Start();
 
+			SyncChartTraderAccount();
 			RefreshUi();
 		}
 
@@ -1081,7 +1217,106 @@ namespace NinjaTrader.NinjaScript.Indicators.icPA
 				return;
 			}
 
+			SyncChartTraderAccount();
 			RefreshUi();
+		}
+
+		// Follows the account selected in Chart Trader; falls back to the Fallback Account setting
+		private void SyncChartTraderAccount()
+		{
+			if (isTerminated) return;
+
+			bool selectorFound;
+			Account ct = ReadChartTraderAccount(out selectorFound);
+
+			if (selectorFound && ct == null) return;	// selector exists but has no account yet: keep the current one
+
+			if (ct != null)
+				ActivateAccount(ct, true);
+			else
+				ActivateAccount(fallbackAccount, false);
+		}
+
+		private Account ReadChartTraderAccount(out bool selectorFound)
+		{
+			selectorFound = false;
+			try
+			{
+				// Once found, the selector is kept (it stays alive while its tab is hidden)
+				if (chartTraderSelector == null && DateTime.UtcNow >= nextSelectorSearch)
+				{
+					chartTraderSelector = FindChartTraderSelector();
+					nextSelectorSearch = DateTime.UtcNow.AddSeconds(5);	// limits tree searches while Chart Trader is missing
+				}
+
+				if (chartTraderSelector == null) return null;
+				selectorFound = true;
+				return chartTraderSelector.SelectedAccount;
+			}
+			catch
+			{
+				chartTraderSelector = null;
+				return null;
+			}
+		}
+
+		// NinjaTrader has no official API for Chart Trader's account; find its account selector in this
+		// chart window, preferring the one inside this chart's own tab.
+		private NinjaTrader.Gui.Tools.AccountSelector FindChartTraderSelector()
+		{
+			if (ChartControl == null) return null;
+			Window window = Window.GetWindow(ChartControl);
+			if (window == null) return null;
+
+			ChartTab myTab = null;
+			DependencyObject node = ChartControl;
+			while (node != null && myTab == null)
+			{
+				myTab = node as ChartTab;
+				node = VisualTreeHelper.GetParent(node);
+			}
+
+			NinjaTrader.Gui.Tools.AccountSelector named = null, namedInTab = null, any = null;
+			Stack<DependencyObject> stack = new Stack<DependencyObject>();
+			stack.Push(window);
+			int visited = 0;
+
+			while (stack.Count > 0 && visited < 50000)
+			{
+				DependencyObject d = stack.Pop();
+				visited++;
+
+				NinjaTrader.Gui.Tools.AccountSelector sel = d as NinjaTrader.Gui.Tools.AccountSelector;
+				if (sel != null)
+				{
+					if (sel.Name == "ChartTraderControlAccountSelector")
+					{
+						if (named == null) named = sel;
+						if (myTab != null && namedInTab == null && IsDescendantOf(sel, myTab)) namedInTab = sel;
+					}
+					else if (any == null)
+					{
+						any = sel;
+					}
+				}
+
+				int count = VisualTreeHelper.GetChildrenCount(d);
+				for (int i = 0; i < count; i++)
+					stack.Push(VisualTreeHelper.GetChild(d, i));
+			}
+
+			return namedInTab ?? named ?? any;
+		}
+
+		private static bool IsDescendantOf(DependencyObject child, DependencyObject ancestor)
+		{
+			DependencyObject d = child;
+			while (d != null)
+			{
+				if (ReferenceEquals(d, ancestor)) return true;
+				d = VisualTreeHelper.GetParent(d);
+			}
+			return false;
 		}
 
 		private void OnTabSelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -1292,7 +1527,7 @@ namespace NinjaTrader.NinjaScript.Indicators.icPA
 
 		private string HeaderTitle()
 		{
-			return Instrument.MasterInstrument.Name + " \u00B7 " + AccountName;
+			return Instrument.MasterInstrument.Name + " \u00B7 " + AccountLabel(myAccount) + (usingFallback ? " (fallback)" : "");
 		}
 
 		private void SetHeader(string title, string status, Brush dotBrush, Brush statusBrush, Brush headerBg)
@@ -1318,12 +1553,27 @@ namespace NinjaTrader.NinjaScript.Indicators.icPA
 			ApplyDashboardAlignment();
 			if (dimOverlay != null) dimOverlay.Visibility = Visibility.Collapsed;
 
-			// --- Account missing ---
+			headerTitle.Foreground = pal.Strong;
+
+			// --- No account (Chart Trader not found and fallback not found) ---
 			if (myAccount == null)
 			{
-				SetHeader("Account '" + AccountName + "' not found", "Check settings", pal.Danger, pal.Danger, pal.HeaderDanger);
+				SetHeader(Instrument.MasterInstrument.Name + " \u00B7 no account", "Check fallback", pal.Danger, pal.Danger, pal.HeaderDanger);
 				bodyPanel.Children.Clear();
 				lastBodyKey = null;
+				centerText.Visibility = Visibility.Collapsed;
+				return;
+			}
+
+			// --- Ignored account: header only, greyed out ---
+			if (isIgnored)
+			{
+				SetHeader(HeaderTitle(), "Ignored, no limits", pal.Muted, pal.Muted, Brushes.Transparent);
+				headerTitle.Foreground = pal.Muted;
+				bodyPanel.Children.Clear();
+				bodyPanel.Visibility = Visibility.Collapsed;
+				lastBodyKey = null;
+				lastWarningSounded = "";
 				centerText.Visibility = Visibility.Collapsed;
 				return;
 			}
@@ -1577,44 +1827,48 @@ namespace NinjaTrader.NinjaScript.Indicators.icPA
 		// ---------------- 1. General ----------------
 		[NinjaScriptProperty]
 		[TypeConverter(typeof(NinjaTrader.NinjaScript.AccountNameConverter))]
-		[Display(Name = "Account Name", Description = "The account whose fills are tracked.", GroupName = "1. General", Order = 1)]
+		[Display(Name = "Fallback Account", Description = "Fallback only. The indicator tracks the account selected in this chart's Chart Trader and follows it when you switch. This account is used only when Chart Trader's account can't be read; the dashboard header then shows '(fallback)'.", GroupName = "1. General", Order = 1)]
 		public string AccountName { get; set; }
 
 		[NinjaScriptProperty]
-		[Display(Name = "Limit Mode", Description = "Quantity: trade count and streak limits only. Dollar: max daily loss and profit target only. Either: whichever limit is hit first.", GroupName = "1. General", Order = 2)]
+		[Display(Name = "Ignored Accounts", Description = "Comma-separated account names with no limits, e.g. Sim101, Playback101. When the tracked account is on this list nothing is tracked and the dashboard shows 'Ignored, no limits'. Not case-sensitive.", GroupName = "1. General", Order = 2)]
+		public string IgnoredAccounts { get; set; }
+
+		[NinjaScriptProperty]
+		[Display(Name = "Limit Mode", Description = "Quantity: trade count and streak limits only. Dollar: max daily loss and profit target only. Either: whichever limit is hit first.", GroupName = "1. General", Order = 3)]
 		public icPATL_LimitMode ActiveLimitMode { get; set; }
 
 		[NinjaScriptProperty]
 		[RefreshProperties(RefreshProperties.All)]
-		[Display(Name = "Use Account-Wide PnL", Description = "Off: P&L from this instrument's fills this session. On: the account's total realized P&L (all instruments, NinjaTrader's reset schedule). Limits always use realized (closed-trade) P&L.", GroupName = "1. General", Order = 3)]
+		[Display(Name = "Use Account-Wide PnL", Description = "Off: P&L from this instrument's fills this session. On: the account's total realized P&L (all instruments, NinjaTrader's reset schedule). Limits always use realized (closed-trade) P&L.", GroupName = "1. General", Order = 4)]
 		public bool UseAccountWidePnl { get; set; }
 
 		[NinjaScriptProperty]
 		[RefreshProperties(RefreshProperties.All)]
-		[Display(Name = "Enable Trade Window", Description = "Only allow trading between the start and end time.", GroupName = "1. General", Order = 4)]
+		[Display(Name = "Enable Trade Window", Description = "Only allow trading between the start and end time.", GroupName = "1. General", Order = 5)]
 		public bool EnableTradeWindow { get; set; }
 
 		[NinjaScriptProperty]
 		[PropertyEditor("NinjaTrader.Gui.Tools.TimeEditorKey")]
-		[Display(Name = "Start Time", Description = "When you are allowed to begin trading (in the window time zone).", GroupName = "1. General", Order = 5)]
+		[Display(Name = "Start Time", Description = "When you are allowed to begin trading (in the window time zone).", GroupName = "1. General", Order = 6)]
 		public DateTime StartTime { get; set; }
 
 		[NinjaScriptProperty]
 		[PropertyEditor("NinjaTrader.Gui.Tools.TimeEditorKey")]
-		[Display(Name = "End Time", Description = "When you must stop trading (in the window time zone).", GroupName = "1. General", Order = 6)]
+		[Display(Name = "End Time", Description = "When you must stop trading (in the window time zone).", GroupName = "1. General", Order = 7)]
 		public DateTime EndTime { get; set; }
 
 		[NinjaScriptProperty]
-		[Display(Name = "Window Time Zone", Description = "Time zone the start and end times are in. Daylight saving is handled automatically. 'NinjaTraderSetting' uses your NinjaTrader time zone.", GroupName = "1. General", Order = 7)]
+		[Display(Name = "Window Time Zone", Description = "Time zone the start and end times are in. Daylight saving is handled automatically. 'NinjaTraderSetting' uses your NinjaTrader time zone.", GroupName = "1. General", Order = 8)]
 		public icPATL_WindowTimeZone WindowTimeZone { get; set; }
 
 		[NinjaScriptProperty]
 		[RefreshProperties(RefreshProperties.All)]
-		[Display(Name = "Count Only Trades In Window", Description = "Only count trades opened inside this chart's trade window (trade count, streaks, cooldown and, per the scope below, dollar limits). Lets two charts on the same instrument run separate rules in different windows. After the window ends the chart shows 'Window closed'. Shown when the trade window is enabled.", GroupName = "1. General", Order = 8)]
+		[Display(Name = "Count Only Trades In Window", Description = "Only count trades opened inside this chart's trade window (trade count, streaks, cooldown and, per the scope below, dollar limits). Lets two charts on the same instrument run separate rules in different windows. After the window ends the chart shows 'Window closed'. Shown when the trade window is enabled.", GroupName = "1. General", Order = 9)]
 		public bool CountOnlyTradesInWindow { get; set; }
 
 		[NinjaScriptProperty]
-		[Display(Name = "Dollar Limits Scope", Description = "PerWindow: max daily loss and profit target count only this window's trades. WholeSession: they count every trade closed this session. Shown when Count Only Trades In Window is on and Use Account-Wide PnL is off.", GroupName = "1. General", Order = 9)]
+		[Display(Name = "Dollar Limits Scope", Description = "PerWindow: max daily loss and profit target count only this window's trades. WholeSession: they count every trade closed this session. Shown when Count Only Trades In Window is on and Use Account-Wide PnL is off.", GroupName = "1. General", Order = 10)]
 		public icPATL_DollarScope DollarLimitsScope { get; set; }
 
 		// ---------------- 2. Visuals (no NinjaScriptProperty: keeps the indicator label short) ----------------
@@ -1760,18 +2014,18 @@ namespace NinjaTrader.NinjaScript.Indicators
 	public partial class Indicator : NinjaTrader.Gui.NinjaScript.IndicatorRenderBase
 	{
 		private icPA.icPATradeLimiter[] cacheicPATradeLimiter;
-		public icPA.icPATradeLimiter icPATradeLimiter(string accountName, icPATL_LimitMode activeLimitMode, bool useAccountWidePnl, bool enableTradeWindow, DateTime startTime, DateTime endTime, icPATL_WindowTimeZone windowTimeZone, bool countOnlyTradesInWindow, icPATL_DollarScope dollarLimitsScope, int maxTotalTrades, int maxConsecutiveWins, int maxConsecutiveLosses, double maxDailyLoss, double dailyProfitTarget, int cooldownMinutes, bool warnOneFromLimit, int warnAtLossPercent)
+		public icPA.icPATradeLimiter icPATradeLimiter(string accountName, string ignoredAccounts, icPATL_LimitMode activeLimitMode, bool useAccountWidePnl, bool enableTradeWindow, DateTime startTime, DateTime endTime, icPATL_WindowTimeZone windowTimeZone, bool countOnlyTradesInWindow, icPATL_DollarScope dollarLimitsScope, int maxTotalTrades, int maxConsecutiveWins, int maxConsecutiveLosses, double maxDailyLoss, double dailyProfitTarget, int cooldownMinutes, bool warnOneFromLimit, int warnAtLossPercent)
 		{
-			return icPATradeLimiter(Input, accountName, activeLimitMode, useAccountWidePnl, enableTradeWindow, startTime, endTime, windowTimeZone, countOnlyTradesInWindow, dollarLimitsScope, maxTotalTrades, maxConsecutiveWins, maxConsecutiveLosses, maxDailyLoss, dailyProfitTarget, cooldownMinutes, warnOneFromLimit, warnAtLossPercent);
+			return icPATradeLimiter(Input, accountName, ignoredAccounts, activeLimitMode, useAccountWidePnl, enableTradeWindow, startTime, endTime, windowTimeZone, countOnlyTradesInWindow, dollarLimitsScope, maxTotalTrades, maxConsecutiveWins, maxConsecutiveLosses, maxDailyLoss, dailyProfitTarget, cooldownMinutes, warnOneFromLimit, warnAtLossPercent);
 		}
 
-		public icPA.icPATradeLimiter icPATradeLimiter(ISeries<double> input, string accountName, icPATL_LimitMode activeLimitMode, bool useAccountWidePnl, bool enableTradeWindow, DateTime startTime, DateTime endTime, icPATL_WindowTimeZone windowTimeZone, bool countOnlyTradesInWindow, icPATL_DollarScope dollarLimitsScope, int maxTotalTrades, int maxConsecutiveWins, int maxConsecutiveLosses, double maxDailyLoss, double dailyProfitTarget, int cooldownMinutes, bool warnOneFromLimit, int warnAtLossPercent)
+		public icPA.icPATradeLimiter icPATradeLimiter(ISeries<double> input, string accountName, string ignoredAccounts, icPATL_LimitMode activeLimitMode, bool useAccountWidePnl, bool enableTradeWindow, DateTime startTime, DateTime endTime, icPATL_WindowTimeZone windowTimeZone, bool countOnlyTradesInWindow, icPATL_DollarScope dollarLimitsScope, int maxTotalTrades, int maxConsecutiveWins, int maxConsecutiveLosses, double maxDailyLoss, double dailyProfitTarget, int cooldownMinutes, bool warnOneFromLimit, int warnAtLossPercent)
 		{
 			if (cacheicPATradeLimiter != null)
 				for (int idx = 0; idx < cacheicPATradeLimiter.Length; idx++)
-					if (cacheicPATradeLimiter[idx] != null && cacheicPATradeLimiter[idx].AccountName == accountName && cacheicPATradeLimiter[idx].ActiveLimitMode == activeLimitMode && cacheicPATradeLimiter[idx].UseAccountWidePnl == useAccountWidePnl && cacheicPATradeLimiter[idx].EnableTradeWindow == enableTradeWindow && cacheicPATradeLimiter[idx].StartTime == startTime && cacheicPATradeLimiter[idx].EndTime == endTime && cacheicPATradeLimiter[idx].WindowTimeZone == windowTimeZone && cacheicPATradeLimiter[idx].CountOnlyTradesInWindow == countOnlyTradesInWindow && cacheicPATradeLimiter[idx].DollarLimitsScope == dollarLimitsScope && cacheicPATradeLimiter[idx].MaxTotalTrades == maxTotalTrades && cacheicPATradeLimiter[idx].MaxConsecutiveWins == maxConsecutiveWins && cacheicPATradeLimiter[idx].MaxConsecutiveLosses == maxConsecutiveLosses && cacheicPATradeLimiter[idx].MaxDailyLoss == maxDailyLoss && cacheicPATradeLimiter[idx].DailyProfitTarget == dailyProfitTarget && cacheicPATradeLimiter[idx].CooldownMinutes == cooldownMinutes && cacheicPATradeLimiter[idx].WarnOneFromLimit == warnOneFromLimit && cacheicPATradeLimiter[idx].WarnAtLossPercent == warnAtLossPercent && cacheicPATradeLimiter[idx].EqualsInput(input))
+					if (cacheicPATradeLimiter[idx] != null && cacheicPATradeLimiter[idx].AccountName == accountName && cacheicPATradeLimiter[idx].IgnoredAccounts == ignoredAccounts && cacheicPATradeLimiter[idx].ActiveLimitMode == activeLimitMode && cacheicPATradeLimiter[idx].UseAccountWidePnl == useAccountWidePnl && cacheicPATradeLimiter[idx].EnableTradeWindow == enableTradeWindow && cacheicPATradeLimiter[idx].StartTime == startTime && cacheicPATradeLimiter[idx].EndTime == endTime && cacheicPATradeLimiter[idx].WindowTimeZone == windowTimeZone && cacheicPATradeLimiter[idx].CountOnlyTradesInWindow == countOnlyTradesInWindow && cacheicPATradeLimiter[idx].DollarLimitsScope == dollarLimitsScope && cacheicPATradeLimiter[idx].MaxTotalTrades == maxTotalTrades && cacheicPATradeLimiter[idx].MaxConsecutiveWins == maxConsecutiveWins && cacheicPATradeLimiter[idx].MaxConsecutiveLosses == maxConsecutiveLosses && cacheicPATradeLimiter[idx].MaxDailyLoss == maxDailyLoss && cacheicPATradeLimiter[idx].DailyProfitTarget == dailyProfitTarget && cacheicPATradeLimiter[idx].CooldownMinutes == cooldownMinutes && cacheicPATradeLimiter[idx].WarnOneFromLimit == warnOneFromLimit && cacheicPATradeLimiter[idx].WarnAtLossPercent == warnAtLossPercent && cacheicPATradeLimiter[idx].EqualsInput(input))
 						return cacheicPATradeLimiter[idx];
-			return CacheIndicator<icPA.icPATradeLimiter>(new icPA.icPATradeLimiter(){ AccountName = accountName, ActiveLimitMode = activeLimitMode, UseAccountWidePnl = useAccountWidePnl, EnableTradeWindow = enableTradeWindow, StartTime = startTime, EndTime = endTime, WindowTimeZone = windowTimeZone, CountOnlyTradesInWindow = countOnlyTradesInWindow, DollarLimitsScope = dollarLimitsScope, MaxTotalTrades = maxTotalTrades, MaxConsecutiveWins = maxConsecutiveWins, MaxConsecutiveLosses = maxConsecutiveLosses, MaxDailyLoss = maxDailyLoss, DailyProfitTarget = dailyProfitTarget, CooldownMinutes = cooldownMinutes, WarnOneFromLimit = warnOneFromLimit, WarnAtLossPercent = warnAtLossPercent }, input, ref cacheicPATradeLimiter);
+			return CacheIndicator<icPA.icPATradeLimiter>(new icPA.icPATradeLimiter(){ AccountName = accountName, IgnoredAccounts = ignoredAccounts, ActiveLimitMode = activeLimitMode, UseAccountWidePnl = useAccountWidePnl, EnableTradeWindow = enableTradeWindow, StartTime = startTime, EndTime = endTime, WindowTimeZone = windowTimeZone, CountOnlyTradesInWindow = countOnlyTradesInWindow, DollarLimitsScope = dollarLimitsScope, MaxTotalTrades = maxTotalTrades, MaxConsecutiveWins = maxConsecutiveWins, MaxConsecutiveLosses = maxConsecutiveLosses, MaxDailyLoss = maxDailyLoss, DailyProfitTarget = dailyProfitTarget, CooldownMinutes = cooldownMinutes, WarnOneFromLimit = warnOneFromLimit, WarnAtLossPercent = warnAtLossPercent }, input, ref cacheicPATradeLimiter);
 		}
 	}
 }
@@ -1780,14 +2034,14 @@ namespace NinjaTrader.NinjaScript.MarketAnalyzerColumns
 {
 	public partial class MarketAnalyzerColumn : MarketAnalyzerColumnBase
 	{
-		public Indicators.icPA.icPATradeLimiter icPATradeLimiter(string accountName, icPATL_LimitMode activeLimitMode, bool useAccountWidePnl, bool enableTradeWindow, DateTime startTime, DateTime endTime, icPATL_WindowTimeZone windowTimeZone, bool countOnlyTradesInWindow, icPATL_DollarScope dollarLimitsScope, int maxTotalTrades, int maxConsecutiveWins, int maxConsecutiveLosses, double maxDailyLoss, double dailyProfitTarget, int cooldownMinutes, bool warnOneFromLimit, int warnAtLossPercent)
+		public Indicators.icPA.icPATradeLimiter icPATradeLimiter(string accountName, string ignoredAccounts, icPATL_LimitMode activeLimitMode, bool useAccountWidePnl, bool enableTradeWindow, DateTime startTime, DateTime endTime, icPATL_WindowTimeZone windowTimeZone, bool countOnlyTradesInWindow, icPATL_DollarScope dollarLimitsScope, int maxTotalTrades, int maxConsecutiveWins, int maxConsecutiveLosses, double maxDailyLoss, double dailyProfitTarget, int cooldownMinutes, bool warnOneFromLimit, int warnAtLossPercent)
 		{
-			return indicator.icPATradeLimiter(Input, accountName, activeLimitMode, useAccountWidePnl, enableTradeWindow, startTime, endTime, windowTimeZone, countOnlyTradesInWindow, dollarLimitsScope, maxTotalTrades, maxConsecutiveWins, maxConsecutiveLosses, maxDailyLoss, dailyProfitTarget, cooldownMinutes, warnOneFromLimit, warnAtLossPercent);
+			return indicator.icPATradeLimiter(Input, accountName, ignoredAccounts, activeLimitMode, useAccountWidePnl, enableTradeWindow, startTime, endTime, windowTimeZone, countOnlyTradesInWindow, dollarLimitsScope, maxTotalTrades, maxConsecutiveWins, maxConsecutiveLosses, maxDailyLoss, dailyProfitTarget, cooldownMinutes, warnOneFromLimit, warnAtLossPercent);
 		}
 
-		public Indicators.icPA.icPATradeLimiter icPATradeLimiter(ISeries<double> input , string accountName, icPATL_LimitMode activeLimitMode, bool useAccountWidePnl, bool enableTradeWindow, DateTime startTime, DateTime endTime, icPATL_WindowTimeZone windowTimeZone, bool countOnlyTradesInWindow, icPATL_DollarScope dollarLimitsScope, int maxTotalTrades, int maxConsecutiveWins, int maxConsecutiveLosses, double maxDailyLoss, double dailyProfitTarget, int cooldownMinutes, bool warnOneFromLimit, int warnAtLossPercent)
+		public Indicators.icPA.icPATradeLimiter icPATradeLimiter(ISeries<double> input , string accountName, string ignoredAccounts, icPATL_LimitMode activeLimitMode, bool useAccountWidePnl, bool enableTradeWindow, DateTime startTime, DateTime endTime, icPATL_WindowTimeZone windowTimeZone, bool countOnlyTradesInWindow, icPATL_DollarScope dollarLimitsScope, int maxTotalTrades, int maxConsecutiveWins, int maxConsecutiveLosses, double maxDailyLoss, double dailyProfitTarget, int cooldownMinutes, bool warnOneFromLimit, int warnAtLossPercent)
 		{
-			return indicator.icPATradeLimiter(input, accountName, activeLimitMode, useAccountWidePnl, enableTradeWindow, startTime, endTime, windowTimeZone, countOnlyTradesInWindow, dollarLimitsScope, maxTotalTrades, maxConsecutiveWins, maxConsecutiveLosses, maxDailyLoss, dailyProfitTarget, cooldownMinutes, warnOneFromLimit, warnAtLossPercent);
+			return indicator.icPATradeLimiter(input, accountName, ignoredAccounts, activeLimitMode, useAccountWidePnl, enableTradeWindow, startTime, endTime, windowTimeZone, countOnlyTradesInWindow, dollarLimitsScope, maxTotalTrades, maxConsecutiveWins, maxConsecutiveLosses, maxDailyLoss, dailyProfitTarget, cooldownMinutes, warnOneFromLimit, warnAtLossPercent);
 		}
 	}
 }
@@ -1796,14 +2050,14 @@ namespace NinjaTrader.NinjaScript.Strategies
 {
 	public partial class Strategy : NinjaTrader.Gui.NinjaScript.StrategyRenderBase
 	{
-		public Indicators.icPA.icPATradeLimiter icPATradeLimiter(string accountName, icPATL_LimitMode activeLimitMode, bool useAccountWidePnl, bool enableTradeWindow, DateTime startTime, DateTime endTime, icPATL_WindowTimeZone windowTimeZone, bool countOnlyTradesInWindow, icPATL_DollarScope dollarLimitsScope, int maxTotalTrades, int maxConsecutiveWins, int maxConsecutiveLosses, double maxDailyLoss, double dailyProfitTarget, int cooldownMinutes, bool warnOneFromLimit, int warnAtLossPercent)
+		public Indicators.icPA.icPATradeLimiter icPATradeLimiter(string accountName, string ignoredAccounts, icPATL_LimitMode activeLimitMode, bool useAccountWidePnl, bool enableTradeWindow, DateTime startTime, DateTime endTime, icPATL_WindowTimeZone windowTimeZone, bool countOnlyTradesInWindow, icPATL_DollarScope dollarLimitsScope, int maxTotalTrades, int maxConsecutiveWins, int maxConsecutiveLosses, double maxDailyLoss, double dailyProfitTarget, int cooldownMinutes, bool warnOneFromLimit, int warnAtLossPercent)
 		{
-			return indicator.icPATradeLimiter(Input, accountName, activeLimitMode, useAccountWidePnl, enableTradeWindow, startTime, endTime, windowTimeZone, countOnlyTradesInWindow, dollarLimitsScope, maxTotalTrades, maxConsecutiveWins, maxConsecutiveLosses, maxDailyLoss, dailyProfitTarget, cooldownMinutes, warnOneFromLimit, warnAtLossPercent);
+			return indicator.icPATradeLimiter(Input, accountName, ignoredAccounts, activeLimitMode, useAccountWidePnl, enableTradeWindow, startTime, endTime, windowTimeZone, countOnlyTradesInWindow, dollarLimitsScope, maxTotalTrades, maxConsecutiveWins, maxConsecutiveLosses, maxDailyLoss, dailyProfitTarget, cooldownMinutes, warnOneFromLimit, warnAtLossPercent);
 		}
 
-		public Indicators.icPA.icPATradeLimiter icPATradeLimiter(ISeries<double> input , string accountName, icPATL_LimitMode activeLimitMode, bool useAccountWidePnl, bool enableTradeWindow, DateTime startTime, DateTime endTime, icPATL_WindowTimeZone windowTimeZone, bool countOnlyTradesInWindow, icPATL_DollarScope dollarLimitsScope, int maxTotalTrades, int maxConsecutiveWins, int maxConsecutiveLosses, double maxDailyLoss, double dailyProfitTarget, int cooldownMinutes, bool warnOneFromLimit, int warnAtLossPercent)
+		public Indicators.icPA.icPATradeLimiter icPATradeLimiter(ISeries<double> input , string accountName, string ignoredAccounts, icPATL_LimitMode activeLimitMode, bool useAccountWidePnl, bool enableTradeWindow, DateTime startTime, DateTime endTime, icPATL_WindowTimeZone windowTimeZone, bool countOnlyTradesInWindow, icPATL_DollarScope dollarLimitsScope, int maxTotalTrades, int maxConsecutiveWins, int maxConsecutiveLosses, double maxDailyLoss, double dailyProfitTarget, int cooldownMinutes, bool warnOneFromLimit, int warnAtLossPercent)
 		{
-			return indicator.icPATradeLimiter(input, accountName, activeLimitMode, useAccountWidePnl, enableTradeWindow, startTime, endTime, windowTimeZone, countOnlyTradesInWindow, dollarLimitsScope, maxTotalTrades, maxConsecutiveWins, maxConsecutiveLosses, maxDailyLoss, dailyProfitTarget, cooldownMinutes, warnOneFromLimit, warnAtLossPercent);
+			return indicator.icPATradeLimiter(input, accountName, ignoredAccounts, activeLimitMode, useAccountWidePnl, enableTradeWindow, startTime, endTime, windowTimeZone, countOnlyTradesInWindow, dollarLimitsScope, maxTotalTrades, maxConsecutiveWins, maxConsecutiveLosses, maxDailyLoss, dailyProfitTarget, cooldownMinutes, warnOneFromLimit, warnAtLossPercent);
 		}
 	}
 }

@@ -20,14 +20,14 @@ Watch the complete breakdown of parameters, price action context, and chart exam
 
 ---
 
-## 🆕 What's New in v3.0.0
+## 🆕 What's New in v3.1.0
 
-- **Breaking change: order blocking removed.** The three Block Entries settings are gone. The indicator no longer cancels or submits any orders; it only reads your fills and shows your limits. Saved templates still load, and the removed settings are ignored.
-- **Count Only Trades In Window:** each chart can count only the trades opened inside its own trade window. Run the indicator on two charts of the same instrument (for example a 400-tick chart in the morning and a 2000-tick chart in the afternoon) with a separate rule set for each window.
-- **Dollar Limits Scope:** with window-only counting, choose whether the max daily loss and profit target apply per window (default) or to the whole session.
-- **Window closed display:** once a chart's window ends, it shows "Window closed" and the next opening time instead of a limit or cooldown message.
-- **Cleaner settings panel:** settings that don't apply to your current choices are hidden.
-- **Better bottom alignment:** bottom dashboard positions now sit above the time axis and the © NinjaTrader text, in line with other icPA chart toolbars, whatever the axis height or display scaling.
+- **Follows your Chart Trader account:** the indicator now tracks the account selected in this chart's Chart Trader and switches with you when you change it. No need to pick the account in the indicator settings.
+- **Limits per account:** each account keeps its own trade count, streaks, P&L, cooldown and limits, rebuilt from that account's fills for the day. Switch accounts and the dashboard shows that account's numbers.
+- **Fallback Account:** the old Account Name setting is now Fallback Account. It is used only when Chart Trader's account can't be read, and the dashboard header then shows "(fallback)".
+- **Ignored Accounts:** list the accounts you don't want limits on (for example a test Sim account). On an ignored account nothing is tracked and the dashboard shows "Ignored, no limits".
+
+> Upgrading from v3.0.0: remove the indicator from your charts and add it again so the new setting appears.
 
 ---
 
@@ -51,7 +51,7 @@ If this tool saves you screen time, improves your execution, or cleans up your c
 
 ## ⚡ Key Features
 
-- **Session Limits From Your Real Fills:** Counts completed trades, consecutive wins and losses, and realized P&L (commissions included) from the account's executions for this instrument, or uses the account-wide realized P&L. Limits use closed-trade P&L only; open P&L is shown for information and turns amber if closing now would breach your max daily loss.
+- **Session Limits From Your Real Fills:** Counts completed trades, consecutive wins and losses, and realized P&L (commissions included) from the Chart Trader account's executions for this instrument, or uses the account-wide realized P&L. Each account is tracked separately, and test accounts can be ignored. Limits use closed-trade P&L only; open P&L is shown for information and turns amber if closing now would breach your max daily loss.
 - **Early Warnings, Cooldown & Trade Window:** Amber warning and sound when you are one trade or one loss from a limit, or when a set percentage of the max daily loss is used. Optional cooldown after each losing trade with a countdown, and an optional trading-hours window with its own time zone (daylight saving handled, follows the Playback clock).
 - **One Rule Set Per Window:** With Count Only Trades In Window, each chart counts only the trades you opened inside its window, so you can keep different limits for different sessions. When a limit is reached, the chart dims behind a clear on-chart message, colour-coded by reason.
 - **PATS & Context Aligned:** Designed for Price Action principles (Mack / Thomas Wade) and disciplined futures execution.
@@ -91,7 +91,8 @@ Some settings only appear when they apply: **Count Only Trades In Window** needs
 
 | Parameter | Group | Type | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| Account Name | 1. General | Account | Sim101 | The account whose fills are tracked. |
+| Fallback Account | 1. General | Account | Sim101 | Fallback only. Used when Chart Trader's account can't be read; the dashboard header then shows "(fallback)". |
+| Ignored Accounts | 1. General | Text | (empty) | Comma-separated account names with no limits, e.g. `Sim101, Playback101`. Not case-sensitive. On an ignored account nothing is tracked and the dashboard shows "Ignored, no limits". |
 | Limit Mode | 1. General | Quantity / Dollar / Either | Either | Quantity: trade count and streak limits only. Dollar: max daily loss and profit target only. Either: whichever limit is hit first. |
 | Use Account-Wide PnL | 1. General | Bool | False | Off: P&L from this instrument's fills this session. On: the account's total realized P&L (all instruments, NinjaTrader's reset schedule). |
 | Enable Trade Window | 1. General | Bool | False | Only allow trading between the start and end time. |
@@ -125,6 +126,7 @@ Some settings only appear when they apply: **Count Only Trades In Window** needs
 
 ## 📝 Changelog
 
+- **v3.1.0** (2026-12-23) - Tracks the account selected in Chart Trader and follows it when you switch; limits are tracked per account. "Account Name" is now "Fallback Account", used only when Chart Trader's account can't be read. New Ignored Accounts setting.
 - **v3.0.0** (2026-12-22) - **Breaking:** order blocking removed (Block Entries After Limit, Block Entries Outside Window, Block Entries During Cooldown); the tool is now visual and audible only. New Count Only Trades In Window and Dollar Limits Scope settings; "Window closed" display after a chart's window ends; settings that don't apply are hidden; bottom dashboard positions now sit above the time axis.
 - **v2.3.2** (2023-09-23) - Initial public release. Cleaned and optimized by icPriceAction.
 - **v2.3.1** (date unknown) - Loss cooldown with countdown and optional entry blocking; a blocked fill is undone only once across several charts; blocked limit-order cancels retry, plus a once-a-second sweep.
